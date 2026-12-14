@@ -1,0 +1,165 @@
+version: "3.8"
+
+services:
+  __APP_ID__:
+    # Eonvelope 0.8.1 is a self-hosted email archiving server: it
+    # continuously fetches mail from your own mailboxes (IMAP, POP,
+    # Exchange, JMAP), stores it in a searchable archive and lets
+    # you browse, filter, export and restore it from a web UI and a
+    # REST API. Packaged unmodified from the upstream author's
+    # official Docker Hub image dacid99/eonvelope:0.8.1,
+    # version-pinned for amd64 and arm64 (verified from the Docker
+    # Hub API), not latest. The image is about 273 MB per
+    # architecture. Licence: AGPL-3.0 (upstream LICENSE bundled
+    # verbatim as upstream-LICENSE.txt). This package is not
+    # affiliated with or endorsed by the upstream project.
+    # One container; all state lives in the one app data folder
+    # below, so no external database or service is needed. The
+    # upstream compose ships a separate MariaDB container, but the
+    # image supports an embedded database (DATABASE_TYPE=sqlite3,
+    # documented in the upstream configuration reference), and
+    # this package uses it: the SQLite database lives at
+    # /mnt/archive/eonvelope.sqlite3. The message broker
+    # (RabbitMQ) and the mail-fetching workers (Celery) run
+    # inside the same container, as upstream's own image does.
+    image: dacid99/eonvelope:0.8.1
+    container_name: __APP_ID__
+    restart: unless-stopped
+    # Web UI and REST API only (8443 inside the container) at
+    # https://<NAS>:18711. The server uses HTTPS with the
+    # self-signed certificate baked into the upstream image, so
+    # your browser will warn about the certificate on first
+    # visit; that is expected for a LAN-only service. The
+    # container port is 8443, not the upstream default 443: the
+    # upstream web server binds 443, which an unprivileged user
+    # cannot bind, and this package runs as unprivileged
+    # uid/gid 1000:1000 (no root, no extra capabilities, no
+    # privileged mode, no host networking, no devices). See the
+    # entrypoint below for how the port is moved.
+    ports:
+      - "18711:8443"
+    # App data folder: archive/ holds the SQLite database, the
+    # archived mail files, the generated secret files below, the
+    # RabbitMQ data and the wrapper logs; logs/ holds the
+    # application logs (upstream /var/log/eonvelope). Back the
+    # whole folder up; deleting it deletes the database, the
+    # accounts, the archive and everything in it.
+    volumes:
+      - /Volume1/DockerAppData/__APP_ID__/data/archive:/mnt/archive
+      - /Volume1/DockerAppData/__APP_ID__/data/logs:/var/log/eonvelope
+    # Configuration by environment only; no credential is set
+    # here. DATABASE_TYPE=sqlite3 selects the embedded database
+    # (DATABASE is the SQLite file path inside the archive
+    # folder); ALLOWED_HOSTS=* lets the NAS answer on its LAN
+    # address; DEBUG=False keeps Django in production mode.
+    # The Django SECRET_KEY and the first admin password are
+    # NOT set here: the entrypoint below generates them on
+    # first start (see there).
+    environment:
+      - TZ=${TZ:-Asia/Shanghai}
+      - DATABASE_TYPE=sqlite3
+      - DATABASE=/mnt/archive/eonvelope.sqlite3
+      - ALLOWED_HOSTS=*
+      - DEBUG=False
+      - no_proxy=127.0.0.1,localhost
+    # The image runs as root by default and its entrypoint is the
+    # s6 supervisor, whose web server binds container port 443
+    # (unbindable as an unprivileged user) and whose services the
+    # stock image cannot reconfigure. This package therefore
+    # replaces the entrypoint with a small wrapper that runs as
+    # the unprivileged app user (1000:1000, set below) and does
+    # exactly what the stock s6 services do, in the same order:
+    # generate the Django SECRET_KEY and the first admin password
+    # on first start (random, saved mode 600 in the archive
+    # folder as .secrets/secret-key.txt and
+    # .secrets/admin-password.txt, reused on later starts,
+    # never logged), run database migrations, create the admin
+    # user "admin" (skipped if it already exists), start the
+    # bundled RabbitMQ broker (its data, log and pid files are
+    # redirected into the archive folder, since the image
+    # defaults are root-owned), wait for the broker port, start
+    # the Celery beat and worker, then exec gunicorn in the
+    # foreground on 0.0.0.0:8443 with the image's own
+    # self-signed certificate. No credential or key is packaged.
+    # Sign in as admin with the password in
+    # archive/.secrets/admin-password.txt (see the .lang), then
+    # change it. Self-registration is off: only the admin can
+    # create further users. Mail is only fetched from the
+    # accounts an admin adds, and only sent through an SMTP
+    # server an admin configures; nothing leaves the NAS by
+    # default. The server is HTTPS-only but uses a self-signed
+    # certificate, so keep port 18711 on a trusted LAN only and
+    # never expose it directly to the internet (see the .lang).
+    # If RabbitMQ or a Celery worker stops, mail fetching stops
+    # until the container is restarted; the web UI keeps serving
+    # the archive. This is disclosed in the .lang in all 26
+    # languages.
+    user: "1000:1000"
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        set -e
+        mkdir -p /mnt/archive/.secrets /mnt/archive/rabbitmq/mnesia /mnt/archive/rabbitmq/logs /mnt/archive/home /mnt/archive/logs
+        if [ ! -s /mnt/archive/.secrets/secret-key.txt ]; then
+          head -c 48 /dev/urandom | od -An -tx1 | tr -d ' \n' > /mnt/archive/.secrets/secret-key.txt
+          chmod 600 /mnt/archive/.secrets/secret-key.txt
+        fi
+        if [ ! -s /mnt/archive/.secrets/admin-password.txt ]; then
+          head -c 18 /dev/urandom | od -An -tx1 | tr -d ' \n' > /mnt/archive/.secrets/admin-password.txt
+          chmod 600 /mnt/archive/.secrets/admin-password.txt
+        fi
+        SECRET_KEY=$(cat /mnt/archive/.secrets/secret-key.txt)
+        DJANGO_SUPERUSER_PASSWORD=$(cat /mnt/archive/.secrets/admin-password.txt)
+        export SECRET_KEY DJANGO_SUPERUSER_PASSWORD
+        export HOME=/mnt/archive/home
+        export RABBITMQ_MNESIA_DIR=/mnt/archive/rabbitmq/mnesia
+        export RABBITMQ_LOG_BASE=/mnt/archive/rabbitmq/logs
+        export RABBITMQ_PID_FILE=/mnt/archive/rabbitmq/rabbit.pid
+        export RABBITMQ_ENABLED_PLUGINS_FILE=/mnt/archive/rabbitmq/enabled_plugins
+        python3 /opt/manage.py migrate --no-input
+        python3 /opt/manage.py createsuperuser --username=admin --email= --noinput || true
+        rabbitmq-server > /mnt/archive/logs/rabbitmq-stdout.log 2>&1 &
+        for i in $(seq 1 60); do
+          if python3 -c "import socket; s=socket.socket(); s.settimeout(2); s.connect(('127.0.0.1',5672)); s.close()" 2>/dev/null; then
+            break
+          fi
+          sleep 1
+        done
+        celery -A config beat --loglevel=INFO -S django > /mnt/archive/logs/celery-beat-stdout.log 2>&1 &
+        celery -A config worker --loglevel=INFO --without-gossip --without-mingle > /mnt/archive/logs/celery-worker-stdout.log 2>&1 &
+        exec gunicorn config.wsgi --bind 0.0.0.0:8443 --keyfile=/opt/key.pem --certfile=/opt/cert.pem --workers=1 --access-logfile /mnt/archive/logs/gunicorn_access.log
+    # Third-party connection disclosure: by default the server
+    # sends nothing out and makes no update check and no
+    # telemetry. It only contacts mail servers an admin adds
+    # (IMAP, POP, Exchange, JMAP, to fetch mail into the
+    # archive), and only sends mail through an SMTP server an
+    # admin configures. The bundled RabbitMQ broker and Celery
+    # workers talk only to each other on loopback. Privacy:
+    # accounts (passwords stored hashed in the SQLite database),
+    # archived mail and attachments stay on this NAS; anyone who
+    # can read the app data folder can read them, so keep the
+    # LAN trusted and back the folder up. This is disclosed in
+    # the .lang in all 26 languages.
+    healthcheck:
+      # The login page answers 200 once Django and gunicorn are
+      # up; it needs no account and does not depend on the mail
+      # broker, so a broker or fetch hiccup does not flap the
+      # health state. The image ships wget (verified live).
+      # Proxy variables are unset first so the probe always goes
+      # directly to loopback even if the host environment
+      # defines a proxy. The certificate is self-signed, so
+      # --no-check-certificate is required. Verified live: exit
+      # 0 against the running server, exit 1 against a wrong
+      # port. First boot takes about 2 minutes (migrations,
+      # broker start, workers), hence the long start period.
+      test: ["CMD-SHELL", "unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY; wget -q --no-check-certificate -O /dev/null https://127.0.0.1:8443/users/login/ || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 180s
+
+x-app-meta:
+  web:
+    port: 18711
+    protocol: https
